@@ -33,7 +33,10 @@ End your generated text cleanly so the instruction follows naturally.
 Never invent a different winner, result, score, streak, or shot.
 Vary the rhythm, excitement, and phrasing. Routine moments should be natural;
 clutch moments and game winners should feel electric.
-Keep gameplay reactions about 12–25 words, openings and endings about 20–40.
+Keep routine GAMEPLAY reactions to 5–9 words, ideally one punchy sentence.
+For clutch moments and lead changes, allow 10–14 words maximum.
+Prioritize a quick, natural reaction so the next shot instruction follows promptly.
+Keep OPENING and GAME_OVER announcements about 20–40 words.
 Write only the spoken words: no labels, quotes, or stage directions.
 `.trim();
 
