@@ -77,21 +77,28 @@ function clamp(value: number, low: number, high: number): number {
   return Math.min(high, Math.max(low, value));
 }
 
-// Render nine independently labeled circle overlays in a 3-by-3 contact sheet.
-// The model selects a visible overlay; it never invents the final coordinates.
-function makeComparison(jpegBytes: Buffer, candidates: Candidate[]): Buffer {
+// Draw nine labeled, enlarged views of the SAME region of the original image.
+// Crop is chosen from the initial estimate and is identical for every candidate.
+// The original-frame normalized coordinates are transformed into crop pixels.
+function makeComparison(jpegBytes: Buffer, candidates: Candidate[], initial: Candidate): Buffer {
   const decoded = jpeg.decode(jpegBytes, {
     useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20,
   });
   const { width: w, height: h, data } = decoded;
-  const tileW = Math.min(480, w);
-  const scale = tileW / w;
-  const tileH = Math.max(1, Math.round(h * scale));
-  const outW = tileW * 3;
-  const outH = tileH * 3;
+  const tileSize = 384;
+  const outW = tileSize * 3;
+  const outH = tileSize * 3;
   const out = Buffer.alloc(outW * outH * 4, 255);
 
-  // White-on-black digit glyphs to make choices unambiguous.
+  // Keep the entire rim and all nine possible circles visible, even if the
+  // first-pass estimate is off. Square crop is defined in ORIGINAL pixels.
+  const side = Math.min(w, h, Math.max(w * 0.46, initial.diameter * w * 2.8));
+  const midX = initial.cx * w;
+  const midY = initial.cy * h;
+  const left = clamp(midX - side / 2, 0, w - side);
+  const top = clamp(midY - side / 2, 0, h - side);
+  const scale = tileSize / side;
+
   const glyphs: Record<string, string[]> = {
     "1": ["010", "110", "010", "010", "111"],
     "2": ["111", "001", "111", "100", "111"],
@@ -103,24 +110,24 @@ function makeComparison(jpegBytes: Buffer, candidates: Candidate[]): Buffer {
     "8": ["111", "101", "111", "101", "111"],
     "9": ["111", "101", "111", "001", "111"],
   };
+
   for (let i = 0; i < 9; i++) {
-    const ox = (i % 3) * tileW;
-    const oy = Math.floor(i / 3) * tileH;
+    const ox = (i % 3) * tileSize;
+    const oy = Math.floor(i / 3) * tileSize;
     const circle = candidates[i];
-    const cx = circle.cx * tileW;
-    const cy = circle.cy * tileH;
-    const radius = circle.diameter * tileW / 2;
-    const stroke = 3;
-    for (let y = 0; y < tileH; y++) {
-      const sy = Math.min(h - 1, Math.floor(y / scale));
-      for (let x = 0; x < tileW; x++) {
-        const sx = Math.min(w - 1, Math.floor(x / scale));
+    const cx = (circle.cx * w - left) * scale;
+    const cy = (circle.cy * h - top) * scale;
+    const radius = circle.diameter * w * scale / 2;
+    for (let y = 0; y < tileSize; y++) {
+      const sy = clamp(Math.floor(top + (y + 0.5) / scale), 0, h - 1);
+      for (let x = 0; x < tileSize; x++) {
+        const sx = clamp(Math.floor(left + (x + 0.5) / scale), 0, w - 1);
         const src = (sy * w + sx) * 4;
         const dst = ((oy + y) * outW + ox + x) * 4;
         const distance = Math.hypot(x - cx, y - cy);
-        const isRing = Math.abs(distance - radius) <= stroke / 2;
-        const isCross = (Math.abs(x - cx) < 1 && Math.abs(y - cy) < 7) ||
-          (Math.abs(y - cy) < 1 && Math.abs(x - cx) < 7);
+        const isRing = Math.abs(distance - radius) <= 2;
+        const isCross = (Math.abs(x - cx) < 1 && Math.abs(y - cy) < 8) ||
+          (Math.abs(y - cy) < 1 && Math.abs(x - cx) < 8);
         if (isRing || isCross) {
           out[dst] = 255; out[dst + 1] = 65; out[dst + 2] = 0;
         } else {
@@ -131,7 +138,6 @@ function makeComparison(jpegBytes: Buffer, candidates: Candidate[]): Buffer {
         out[dst + 3] = 255;
       }
     }
-    // Number on a black background at upper left of each tile.
     for (let y = 0; y < 46; y++) {
       for (let x = 0; x < 42; x++) {
         const dst = ((oy + y) * outW + ox + x) * 4;
@@ -151,7 +157,8 @@ function makeComparison(jpegBytes: Buffer, candidates: Candidate[]): Buffer {
       }
     }
   }
-  return Buffer.from(jpeg.encode({ data: out, width: outW, height: outH }, 85).data);
+  console.log("Rim candidate crop:", { left, top, side, initial });
+  return Buffer.from(jpeg.encode({ data: out, width: outW, height: outH }, 88).data);
 }
 
 type DetectionResult = { rim: Rim; comparisonImageBase64?: string };
@@ -178,12 +185,12 @@ async function locateRim(apiKey: string, image: Buffer): Promise<DetectionResult
       });
     }
   }
-  const sheet = makeComparison(image, candidates);
+  const sheet = makeComparison(image, candidates, { cx: initial.cx, cy: initial.cy, diameter: initial.diameter });
   const selection = await askVision(
     apiKey,
     sheet,
-    `You are evaluating nine versions of the SAME basketball-hoop photo, arranged in a 3x3 grid. Each tile has a unique number 1 through 9 and an ORANGE circle. The target is the rigid METAL RING where the net attaches, NOT the hanging net or backboard. Compare the ACTUAL DRAWN orange circles against the physical metal ring. Choose the ONE numbered tile whose orange circle best matches the metal ring's center and outer horizontal width. Also decide whether its center needs to move UP, DOWN, or STAY at the same vertical level to match the ring. Return ONLY JSON {"choice":5,"vertical":"same"}. choice must be an integer 1-9; vertical must be "up", "same", or "down". Do not output coordinates.`,
-    "Look at the orange circles actually drawn in the nine numbered photos. Which one visually fits the metal basketball ring best? Is its center too high, too low, or correct vertically?"
+    `You are evaluating nine ENLARGED CLOSE-UPS of the SAME basketball-hoop photo, arranged in a 3x3 grid. Each tile shows exactly the same cropped region. Each tile has a unique number 1 through 9 and an ORANGE circle. The target is the rigid METAL RING where the net attaches, NOT the hanging net or backboard. Compare the ACTUAL DRAWN orange circles against the physical metal ring. The best circle should be centered on the rigid metal ring and its left and right edges should meet the metal ring, not the hanging net. Do not automatically prefer the middle option. Choose the ONE numbered tile whose orange circle best matches the metal ring's center and outer horizontal width. Also decide whether its center needs to move UP, DOWN, or STAY at the same vertical level to match the ring. Return ONLY JSON {"choice":5,"vertical":"same"}. choice must be an integer 1-9; vertical must be "up", "same", or "down". Do not output coordinates.`,
+    "Look at the orange circles actually drawn in the nine ENLARGED numbered photos. Which one visually fits the metal basketball ring best? Is its center too high, too low, or correct vertically?"
   );
   const choice = selection.choice;
   const vertical = selection.vertical;
