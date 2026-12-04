@@ -31,7 +31,7 @@ type DetectionResult = { rim: Rim; comparisonImageBase64?: string };
 // Return no detection rather than silently trusting an unaligned generated image.
 async function editRim(apiKey: string, input: Buffer): Promise<Buffer> {
   const form = new FormData();
-  form.append("model", "gpt-image-1");
+  form.append("model", "gpt-image-1.5");
   form.append("image", new Blob([new Uint8Array(input)], { type: "image/jpeg" }), "hoop.jpg");
   form.append("prompt", "This is a real photograph of a basketball hoop viewed from below. Draw one thin, vivid pure neon-green (#00FF00) CLOSED outline directly along the visible rigid METAL basketball rim where the net attaches. Do not outline the hanging net or backboard. Preserve the original scene, perspective and object locations as closely as possible. No other green marks, text, or shapes.");
   form.append("size", "1024x1536");
