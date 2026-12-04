@@ -3,6 +3,7 @@ import { createHash, createPublicKey, verify } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import jpeg from "jpeg-js";
 import cbor from "cbor";
+import cv from "@techstark/opencv-js";
 
 export const runtime = "nodejs";
 export const maxDuration = 300; // Image editing can take substantially longer than vision calls.
@@ -61,24 +62,7 @@ async function editRim(apiKey: string, input: Buffer): Promise<Buffer> {
 async function alignAndMeasure(original: Buffer, edited: Buffer): Promise<{
   rim: Rim; comparisonImageBase64: string;
 }> {
-  const imported = await import("@techstark/opencv-js");
-const cv: any = (imported as any).default ?? imported;
-
-if (!cv.Mat) {
-  await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(
-      () => reject(new Error("OpenCV initialization timed out")),
-      15000
-    );
-
-    cv.onRuntimeInitialized = () => {
-      clearTimeout(timeout);
-      resolve();
-    };
-  });
-}
-
-if (!cv.Mat) throw new Error("OpenCV is not initialized");
+  if (!cv.Mat) throw new Error("OpenCV is not initialized");
   const src = jpeg.decode(original, { useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20 });
   const dst = jpeg.decode(edited, { useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20 });
   const resources: any[] = [];
