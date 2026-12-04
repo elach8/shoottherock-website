@@ -1,19 +1,18 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
+import sharp from "sharp";
 import cbor from "cbor";
 
 export const runtime = "nodejs";
 
 const MODEL = "gpt-4o";
 const MAX_IMAGE_BYTES = 1_500_000;
-const INSTRUCTIONS = `You are locating the physical metal basketball rim in a frame filmed from a phone placed DIRECTLY UNDER the basket and pointed UPWARD toward the sky. This is an UNDERSIDE view, not the familiar sideline view of a hoop.
+const TIMEOUT_MS = 45_000;
 
-TARGET: the LARGE FOREGROUND basket, not any small distant hoop. Find the rigid circular steel ring where the net attaches. In this underside perspective, the ring can visually ENCIRCLE the UPPER NETTING: net cords may be visible INSIDE the ring's outline. Do not assume that the ring must be above every visible net strand. The net is hanging down toward the camera, so conventional top/bottom visual assumptions are unreliable.
-
-Distinguish the ring from: (1) the dark mounting bracket on the backboard, (2) the straight lower edge of the backboard, (3) the narrow gathered opening at the free end of the net, and (4) net cords themselves. Locate the left and right metal sides of the ring and estimate the geometric center of that SAME ring. The horizontal diameter is the distance between its leftmost and rightmost metal points, not the net's width. Do not put the center on the mounting bracket.
-
-Return only JSON: {"found":true,"cx":0.5,"cy":0.3,"diameter":0.15} or {"found":false}. cx and cy are the metal ring center divided by FULL IMAGE width and height, respectively; diameter is the visible horizontal ring width divided by FULL IMAGE width. Origin is the top-left corner (x increases right, y increases DOWN). If the ring itself cannot be reliably identified, return found=false rather than guess.`;
+type Rim = { found: true; cx: number; cy: number; diameter: number } | { found: false };
+type Box = { found: true; x: number; y: number; width: number; height: number } | { found: false };
 
 function sha256(data: Buffer | string): Buffer {
   return createHash("sha256").update(data).digest();
@@ -25,48 +24,107 @@ function decodeBase64(value: string): Buffer {
   if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(value)) throw new Error("Invalid base64");
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
   const bytes = Buffer.from(normalized, "base64");
-  if (!bytes.length || bytes.toString("base64").replace(/=+$/, "") !== normalized.replace(/=+$/, "")) throw new Error("Invalid base64 encoding");
+  if (!bytes.length || bytes.toString("base64").replace(/=+$/, "") !== normalized.replace(/=+$/, "")) {
+    throw new Error("Invalid base64 encoding");
+  }
   return bytes;
 }
-type Rim = { found: true; cx: number; cy: number; diameter: number } | { found: false };
-async function locateRim(apiKey: string, jpeg: Buffer, instruction: string): Promise<Rim> {
+function unit(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+async function askVision(apiKey: string, jpeg: Buffer, system: string, question: string): Promise<Record<string, unknown>> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45000);
+  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
   let response: Response;
   try {
     response = await fetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: MODEL, temperature: 0, max_tokens: 200,
+        model: MODEL,
+        temperature: 0,
+        max_tokens: 250,
         response_format: { type: "json_object" },
         messages: [
-          { role: "system", content: INSTRUCTIONS },
+          { role: "system", content: system },
           { role: "user", content: [
-            { type: "text", text: instruction },
+            { type: "text", text: question },
             { type: "image_url", image_url: { url: `data:image/jpeg;base64,${jpeg.toString("base64")}`, detail: "high" } },
           ] },
         ],
-      }), cache: "no-store", signal: controller.signal,
+      }),
+      cache: "no-store",
+      signal: controller.signal,
     });
-  } finally { clearTimeout(timeout); }
+  } finally {
+    clearTimeout(timeout);
+  }
   if (!response.ok) {
-    console.error("Rim detection model failed:", response.status);
+    console.error("Rim vision request failed:", response.status);
     throw new Error("Model request failed");
   }
   const result = await response.json();
   const content = result?.choices?.[0]?.message?.content;
   if (typeof content !== "string") throw new Error("Invalid model response");
   const parsed: unknown = JSON.parse(content);
-  if (!parsed || typeof parsed !== "object") throw new Error("Invalid coordinates");
-  const p = parsed as Record<string, unknown>;
-  if (p.found !== true) return { found: false };
-  const { cx, cy, diameter } = p;
-  if (typeof cx !== "number" || typeof cy !== "number" || typeof diameter !== "number" ||
-      !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(diameter) ||
-      cx < 0 || cx > 1 || cy < 0 || cy > 1 || diameter <= 0 || diameter > 1) {
-    throw new Error("Invalid coordinates");
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid model JSON");
+  return parsed as Record<string, unknown>;
+}
+
+async function locateRim(apiKey: string, jpeg: Buffer): Promise<Rim> {
+  // Normalize EXIF orientation so crop geometry and displayed image agree.
+  const normalized = await sharp(jpeg).rotate().jpeg({ quality: 92 }).toBuffer();
+  const metadata = await sharp(normalized).metadata();
+  const imageW = metadata.width;
+  const imageH = metadata.height;
+  if (!imageW || !imageH) throw new Error("Missing image dimensions");
+
+  const region = await askVision(
+    apiKey,
+    normalized,
+    `You are a visual object locator. The camera is DIRECTLY BELOW an outdoor basketball hoop, pointing upward. Identify the LARGE FOREGROUND metal basketball rim (the rigid ring where the net attaches), NOT the small distant hoop, the backboard, the mounting bracket, or the bottom of the net. The metal ring can encircle net cords in this underside view. Return a loose RECTANGULAR region containing the entire metal ring with some context. Coordinates must be fractions of the FULL image, origin top-left. Return ONLY JSON {"found":true,"x":0.4,"y":0.2,"width":0.2,"height":0.2} or {"found":false}. Do not attempt precise circle measurement in this pass.`,
+    "Find the large foreground METAL RIM and give a loose bounding rectangle around the entire ring, not around the net or backboard."
+  );
+  let box: Box = { found: false };
+  if (region.found === true && unit(region.x) && unit(region.y) && unit(region.width) && unit(region.height) &&
+      region.width > 0 && region.height > 0 && region.x + region.width <= 1.001 && region.y + region.height <= 1.001) {
+    box = { found: true, x: region.x, y: region.y, width: region.width, height: region.height };
   }
+  if (!box.found) return { found: false };
+
+  // Expand the coarse region generously; a loose model box must not clip the metal ring.
+  const centerX = (box.x + box.width / 2) * imageW;
+  const centerY = (box.y + box.height / 2) * imageH;
+  const side = Math.max(box.width * imageW, box.height * imageH) * 2.0;
+  const left = Math.max(0, Math.floor(centerX - side / 2));
+  const top = Math.max(0, Math.floor(centerY - side / 2));
+  const right = Math.min(imageW, Math.ceil(centerX + side / 2));
+  const bottom = Math.min(imageH, Math.ceil(centerY + side / 2));
+  const cropW = right - left;
+  const cropH = bottom - top;
+  if (cropW < 20 || cropH < 20) return { found: false };
+
+  const cropped = await sharp(normalized)
+    .extract({ left, top, width: cropW, height: cropH })
+    .resize({ width: 1024, height: 1024, fit: "inside", withoutEnlargement: false })
+    .jpeg({ quality: 94 })
+    .toBuffer();
+
+  const precise = await askVision(
+    apiKey,
+    cropped,
+    `You are measuring the physical METAL basketball rim in a CLOSE-UP image from a camera directly below the hoop. Find the rigid circular ring to which the net is attached. The ring can surround net cords; ignore the cords, backboard edge, bracket, and gathered bottom of the net. Estimate the center of the metal ring and its HORIZONTAL outer diameter. Return ONLY JSON {"found":true,"cx":0.5,"cy":0.5,"diameter":0.4} or {"found":false}. All coordinates are fractions of THIS CROPPED IMAGE (not the original), with top-left origin. cx and cy are the metal ring center, diameter is its leftmost-to-rightmost width divided by crop image width. If the metal rim cannot be identified, return found=false.`,
+    "Look carefully at the metal ring itself. Return its center and horizontal diameter in normalized coordinates of THIS crop."
+  );
+  if (precise.found !== true || !unit(precise.cx) || !unit(precise.cy) || !unit(precise.diameter) || precise.diameter <= 0) {
+    return { found: false };
+  }
+  // Cropping and resizing preserve normalized crop coordinates, so map back in original pixels.
+  const cx = (left + precise.cx * cropW) / imageW;
+  const cy = (top + precise.cy * cropH) / imageH;
+  const diameter = (precise.diameter * cropW) / imageW;
+  if (!unit(cx) || !unit(cy) || !unit(diameter) || diameter <= 0) return { found: false };
   return { found: true, cx, cy, diameter };
 }
 
@@ -134,10 +192,7 @@ export async function POST(request: NextRequest) {
     if (consumeError) return errorResponse("Authentication unavailable.", 503);
     if (consumed !== true) return errorResponse("Challenge expired or already used.", 403);
 
-    // Single high-detail image request. No native image-processing dependencies.
-    // The returned coordinates remain estimates and must be visually verified.
-    const rim = await locateRim(apiKey, image,
-      "The phone is beneath the basket looking up. Find the actual metal circular ring that can surround net cords in this view; do NOT select the backboard bracket or simply the visually highest part of the net. Report the ring center and horizontal diameter in normalized FULL-frame coordinates.");
+    const rim = await locateRim(apiKey, image);
     return NextResponse.json(rim, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("Rim detection error:", error);
