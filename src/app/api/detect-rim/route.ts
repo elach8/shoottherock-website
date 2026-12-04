@@ -62,9 +62,23 @@ async function alignAndMeasure(original: Buffer, edited: Buffer): Promise<{
   rim: Rim; comparisonImageBase64: string;
 }> {
   const imported = await import("@techstark/opencv-js");
-  const cv: any = (imported as any).default ?? imported;
-  if (cv instanceof Promise) await cv;
-  if (!cv.Mat) throw new Error("OpenCV is not initialized");
+const cv: any = (imported as any).default ?? imported;
+
+if (!cv.Mat) {
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error("OpenCV initialization timed out")),
+      15000
+    );
+
+    cv.onRuntimeInitialized = () => {
+      clearTimeout(timeout);
+      resolve();
+    };
+  });
+}
+
+if (!cv.Mat) throw new Error("OpenCV is not initialized");
   const src = jpeg.decode(original, { useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20 });
   const dst = jpeg.decode(edited, { useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20 });
   const resources: any[] = [];
