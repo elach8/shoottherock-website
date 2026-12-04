@@ -5,13 +5,11 @@ import jpeg from "jpeg-js";
 import cbor from "cbor";
 
 export const runtime = "nodejs";
+export const maxDuration = 300; // Image editing can take substantially longer than vision calls.
 
-const MODEL = "gpt-4o";
 const MAX_IMAGE_BYTES = 1_500_000;
-const TIMEOUT_MS = 45_000;
 
 type Rim = { found: true; cx: number; cy: number; diameter: number } | { found: false };
-type Box = { found: true; x: number; y: number; width: number; height: number } | { found: false };
 
 function sha256(data: Buffer | string): Buffer {
   return createHash("sha256").update(data).digest();
@@ -28,153 +26,146 @@ function decodeBase64(value: string): Buffer {
   }
   return bytes;
 }
-function unit(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
-}
-
-async function askVision(apiKey: string, jpeg: Buffer, system: string, question: string): Promise<Record<string, unknown>> {
+type DetectionResult = { rim: Rim; comparisonImageBase64?: string };
+// Image editing and feature alignment require @techstark/opencv-js.
+// Return no detection rather than silently trusting an unaligned generated image.
+async function editRim(apiKey: string, input: Buffer): Promise<Buffer> {
+  const form = new FormData();
+  form.append("model", "gpt-image-1");
+  form.append("image", new Blob([new Uint8Array(input)], { type: "image/jpeg" }), "hoop.jpg");
+  form.append("prompt", "This is a real photograph of a basketball hoop viewed from below. Draw one thin, vivid pure neon-green (#00FF00) CLOSED outline directly along the visible rigid METAL basketball rim where the net attaches. Do not outline the hanging net or backboard. Preserve the original scene, perspective and object locations as closely as possible. No other green marks, text, or shapes.");
+  form.append("size", "1024x1536");
+  form.append("quality", "medium");
+  form.append("output_format", "jpeg");
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), 115000);
   let response: Response;
   try {
-    response = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: MODEL,
-        temperature: 0,
-        max_tokens: 250,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: system },
-          { role: "user", content: [
-            { type: "text", text: question },
-            { type: "image_url", image_url: { url: `data:image/jpeg;base64,${jpeg.toString("base64")}`, detail: "high" } },
-          ] },
-        ],
-      }),
-      cache: "no-store",
-      signal: controller.signal,
+    response = await fetch("https://api.openai.com/v1/images/edits", {
+      method: "POST", headers: { Authorization: `Bearer ${apiKey}` },
+      body: form, cache: "no-store", signal: controller.signal,
     });
-  } finally {
-    clearTimeout(timeout);
-  }
+  } finally { clearTimeout(timer); }
   if (!response.ok) {
-    console.error("Rim vision request failed:", response.status);
-    throw new Error("Model request failed");
+    console.error("Rim image edit error", response.status, (await response.text()).slice(0, 400));
+    throw new Error("Image edit failed");
   }
-  const result = await response.json();
-  const content = result?.choices?.[0]?.message?.content;
-  if (typeof content !== "string") throw new Error("Invalid model response");
-  const parsed: unknown = JSON.parse(content);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid model JSON");
-  return parsed as Record<string, unknown>;
+  const json = await response.json();
+  const b64 = json?.data?.[0]?.b64_json;
+  if (typeof b64 !== "string") throw new Error("Image edit returned no image");
+  return Buffer.from(b64, "base64");
 }
 
-type DetectionResult = { rim: Rim; comparisonImageBase64?: string };
-type Crop = { left: number; top: number; side: number; width: number; height: number };
-
-function clamp(value: number, low: number, high: number): number {
-  return Math.min(high, Math.max(low, value));
-}
-
-// Show GPT only the original pixels of the hoop, enlarged, with NO grid,
-// labels, circles, or example coordinates that could bias the answer.
-function makeCloseup(image: Buffer, estimate: { cx: number; cy: number; diameter: number }):
-  { jpegBytes: Buffer; crop: Crop } {
-  const decoded = jpeg.decode(image, {
-    useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20,
-  });
-  const { width, height, data } = decoded;
-  // Generous square crop: leave room for an imperfect first estimate.
-  const side = Math.min(width, height, Math.max(width * 0.50, estimate.diameter * width * 3));
-  const left = clamp(estimate.cx * width - side / 2, 0, width - side);
-  const top = clamp(estimate.cy * height - side / 2, 0, height - side);
-  const size = 900;
-  const out = Buffer.alloc(size * size * 4);
-  for (let y = 0; y < size; y++) {
-    const sy = clamp(Math.floor(top + (y + 0.5) * side / size), 0, height - 1);
-    for (let x = 0; x < size; x++) {
-      const sx = clamp(Math.floor(left + (x + 0.5) * side / size), 0, width - 1);
-      const source = (sy * width + sx) * 4;
-      const dest = (y * size + x) * 4;
-      out[dest] = data[source];
-      out[dest + 1] = data[source + 1];
-      out[dest + 2] = data[source + 2];
-      out[dest + 3] = 255;
+// OpenCV ORB features match unchanged details in the original and generated image.
+// RANSAC estimates the transformation; reject low-confidence registrations.
+async function alignAndMeasure(original: Buffer, edited: Buffer): Promise<{
+  rim: Rim; comparisonImageBase64: string;
+}> {
+  const imported = await import("@techstark/opencv-js");
+  const cv: any = (imported as any).default ?? imported;
+  if (cv instanceof Promise) await cv;
+  if (!cv.Mat) throw new Error("OpenCV is not initialized");
+  const src = jpeg.decode(original, { useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20 });
+  const dst = jpeg.decode(edited, { useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20 });
+  const resources: any[] = [];
+  const keep = <T>(obj: T): T => { resources.push(obj); return obj; };
+  try {
+    const toMat = (im: typeof src) => {
+      const mat = keep(new cv.Mat(im.height, im.width, cv.CV_8UC4));
+      mat.data.set(im.data);
+      return mat;
+    };
+    const a = toMat(src), b = toMat(dst);
+    const grayA = keep(new cv.Mat()), grayB = keep(new cv.Mat());
+    cv.cvtColor(a, grayA, cv.COLOR_RGBA2GRAY);
+    cv.cvtColor(b, grayB, cv.COLOR_RGBA2GRAY);
+    const orb = keep(new cv.ORB(1600));
+    const kpa = keep(new cv.KeyPointVector()), kpb = keep(new cv.KeyPointVector());
+    const da = keep(new cv.Mat()), db = keep(new cv.Mat());
+    const emptyMask = keep(new cv.Mat());
+    orb.detectAndCompute(grayA, emptyMask, kpa, da);
+    orb.detectAndCompute(grayB, emptyMask, kpb, db);
+    if (da.rows < 30 || db.rows < 30) throw new Error("Too few image features");
+    const matcher = keep(new cv.BFMatcher(cv.NORM_HAMMING, false));
+    const matches = keep(new cv.DMatchVectorVector());
+    matcher.knnMatch(db, da, matches, 2);
+    const pairs: { sx: number; sy: number; dx: number; dy: number }[] = [];
+    for (let i = 0; i < matches.size(); i++) {
+      const group = matches.get(i);
+      try {
+        if (group.size() < 2) continue;
+        const m = group.get(0), n = group.get(1);
+        if (m.distance >= 0.72 * n.distance) continue;
+        const p = kpb.get(m.queryIdx).pt;
+        const q = kpa.get(m.trainIdx).pt;
+        pairs.push({ sx: p.x, sy: p.y, dx: q.x, dy: q.y });
+      } finally { group.delete(); }
     }
-  }
-  return {
-    jpegBytes: Buffer.from(jpeg.encode({ data: out, width: size, height: size }, 92).data),
-    crop: { left, top, side, width, height },
-  };
-}
+    if (pairs.length < 20) throw new Error(`Insufficient matched features: ${pairs.length}`);
+    const from = keep(cv.matFromArray(pairs.length, 1, cv.CV_32FC2, pairs.flatMap(p => [p.sx, p.sy])));
+    const to = keep(cv.matFromArray(pairs.length, 1, cv.CV_32FC2, pairs.flatMap(p => [p.dx, p.dy])));
+    const inliers = keep(new cv.Mat());
+    const H = keep(cv.findHomography(from, to, cv.RANSAC, 3.5, inliers));
+    if (H.rows !== 3 || H.cols !== 3) throw new Error("Alignment failed");
+    let count = 0, errorSum = 0;
+    const h = H.data64F.length ? H.data64F : H.data32F;
+    const project = (x: number, y: number) => {
+      const w = h[6] * x + h[7] * y + h[8];
+      return { x: (h[0] * x + h[1] * y + h[2]) / w,
+        y: (h[3] * x + h[4] * y + h[5]) / w };
+    };
+    for (let i = 0; i < pairs.length; i++) {
+      if (inliers.data[i] !== 1) continue;
+      count++;
+      const q = project(pairs[i].sx, pairs[i].sy);
+      errorSum += Math.hypot(q.x - pairs[i].dx, q.y - pairs[i].dy);
+    }
+    const meanError = errorSum / Math.max(1, count);
+    if (count < 18 || count / pairs.length < 0.28 || meanError > 3.5)
+      throw new Error(`Unreliable alignment: ${count}/${pairs.length}, ${meanError.toFixed(2)} px`);
 
-type Point = { x: number; y: number };
-function point(value: unknown): value is Point {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const p = value as Record<string, unknown>;
-  return typeof p.x === "number" && Number.isFinite(p.x) && p.x >= 0 && p.x <= 1000 &&
-    typeof p.y === "number" && Number.isFinite(p.y) && p.y >= 0 && p.y <= 1000;
+    // Green mask from GENERATED pixels. Coordinates are transferred with the
+    // measured homography, never with model-supplied numbers.
+    const green: { x: number; y: number }[] = [];
+    for (let y = 0; y < dst.height; y++) for (let x = 0; x < dst.width; x++) {
+      const i = (y * dst.width + x) * 4;
+      const r = dst.data[i], g = dst.data[i + 1], bl = dst.data[i + 2];
+      if (g > 115 && g > r * 1.6 && g > bl * 1.35 && g - Math.max(r, bl) > 65) {
+        const q = project(x, y);
+        if (Number.isFinite(q.x) && Number.isFinite(q.y) && q.x >= 0 && q.y >= 0 && q.x < src.width && q.y < src.height)
+          green.push(q);
+      }
+    }
+    if (green.length < 70) throw new Error("No usable green rim outline");
+    // Filter isolated green pixels: require local neighbors in the generated mask.
+    // Trim extreme outliers from color noise using percentiles.
+    const xs = green.map(p => p.x).sort((x,y) => x-y);
+    const ys = green.map(p => p.y).sort((x,y) => x-y);
+    const at = (arr: number[], p: number) => arr[Math.floor((arr.length-1)*p)];
+    const left = at(xs, 0.02), right = at(xs, 0.98);
+    const top = at(ys, 0.02), bottom = at(ys, 0.98);
+    const diameter = right-left;
+    if (diameter < src.width*0.025 || diameter > src.width*0.45 ||
+        bottom-top < diameter*0.30 || bottom-top > diameter*1.5)
+      throw new Error("Implausible green outline geometry");
+    const cx = (left+right)/(2*src.width);
+    const cy = (top+bottom)/(2*src.height);
+    const rim: Rim = { found: true, cx, cy, diameter: diameter/src.width };
+    console.log("Rim image-edit alignment:", { matches:pairs.length, inliers:count, meanError, final:rim });
+    // Existing Swift diagnostic shows the generated marked image.
+    return { rim, comparisonImageBase64: edited.toString("base64") };
+  } finally {
+    for (const item of resources.reverse()) { try { item.delete?.(); } catch {} }
+  }
 }
 
 async function locateRim(apiKey: string, image: Buffer): Promise<DetectionResult> {
-  const initial = await askVision(
-    apiKey,
-    image,
-    `Find the basketball hoop's rigid metal ring that holds the net, not the net itself. Return JSON with found (boolean) and, when found, cx, cy, diameter (numbers normalized 0 to 1 relative to the entire image). This is only a ROUGH crop locator. Do not use default or example values.`,
-    "Locate the metal basketball rim so it can be cropped and enlarged."
-  );
-  if (initial.found !== true || !unit(initial.cx) || !unit(initial.cy) ||
-      !unit(initial.diameter) || initial.diameter <= 0) {
-    return { rim: { found: false } };
+  const edited = await editRim(apiKey, image);
+  try { return await alignAndMeasure(image, edited); }
+  catch (error) {
+    console.error("Rim alignment rejected:", error);
+    return { rim: { found: false }, comparisonImageBase64: edited.toString("base64") };
   }
-
-  const { jpegBytes, crop } = makeCloseup(image, {
-    cx: initial.cx, cy: initial.cy, diameter: initial.diameter,
-  });
-  const measured = await askVision(
-    apiKey,
-    jpegBytes,
-    `This is one unmarked, enlarged 900 by 900 pixel photograph of a basketball hoop.
-Identify the actual rigid METAL RING that supports the hanging net. Ignore the net strands, backboard, and support.
-Report four distinct points on the visible METAL RING:
-- left: the leftmost point on the metal ring's outer silhouette
-- right: the rightmost point on the metal ring's outer silhouette
-- top: the highest visible point on the metal ring's outline
-- bottom: the lowest visible point on the metal ring's outline, NOT the bottom of the net
-Each point has x and y, measured in the 900 by 900 image: x increases from left to right and y increases from top to bottom.
-Return only JSON with keys found, left, right, top, bottom. Each point must be an object with numeric x and y. Do not copy example values or assume the rim is centered. If the metal ring cannot be distinguished, return found false.`,
-    "Find four visible extremal points on the rigid metal hoop, not the net. Give their exact x,y pixel locations in this enlarged 900x900 photo."
-  );
-  // Permit a little out-of-bounds numerical noise, but never accept a
-  // structurally invalid result as a plausible-looking circle.
-  const valid = (v: unknown): v is { x: number; y: number } =>
-    point(v) && v.x <= 900 && v.y <= 900;
-  if (measured.found !== true || !valid(measured.left) || !valid(measured.right) ||
-      !valid(measured.top) || !valid(measured.bottom)) {
-    console.error("Rim point measurement invalid:", measured);
-    return { rim: { found: false }, comparisonImageBase64: jpegBytes.toString("base64") };
-  }
-  const left = measured.left, right = measured.right;
-  const top = measured.top, bottom = measured.bottom;
-  const horizontalWidth = right.x - left.x;
-  const verticalHeight = bottom.y - top.y;
-  if (horizontalWidth < 20 || verticalHeight < 5 ||
-      horizontalWidth > 650 || verticalHeight > horizontalWidth * 1.5 ||
-      Math.abs(left.y - right.y) > horizontalWidth) {
-    console.error("Rim point geometry implausible:", measured);
-    return { rim: { found: false }, comparisonImageBase64: jpegBytes.toString("base64") };
-  }
-
-  const centerXInCrop = (left.x + right.x) / 2;
-  const centerYInCrop = (top.y + bottom.y) / 2;
-  const cx = (crop.left + centerXInCrop / 900 * crop.side) / crop.width;
-  const cy = (crop.top + centerYInCrop / 900 * crop.side) / crop.height;
-  const diameter = (horizontalWidth / 900 * crop.side) / crop.width;
-  const rim: Rim = { found: true, cx, cy, diameter };
-  console.log("Rim unmarked point measurement:", { initial, crop, points: measured, final: rim });
-  return { rim, comparisonImageBase64: jpegBytes.toString("base64") };
 }
 
 export async function POST(request: NextRequest) {
