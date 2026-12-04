@@ -71,35 +71,37 @@ async function askVision(apiKey: string, jpeg: Buffer, system: string, question:
   return parsed as Record<string, unknown>;
 }
 
-type Candidate = { cx: number; cy: number; diameter: number };
+type DetectionResult = { rim: Rim; comparisonImageBase64?: string };
+type Crop = { left: number; top: number; side: number; width: number; height: number };
 
 function clamp(value: number, low: number, high: number): number {
   return Math.min(high, Math.max(low, value));
 }
 
-// Draw nine labeled, enlarged views of the SAME region of the original image.
-// Crop is chosen from the initial estimate and is identical for every candidate.
-// The original-frame normalized coordinates are transformed into crop pixels.
-function makeComparison(jpegBytes: Buffer, candidates: Candidate[], initial: Candidate): Buffer {
-  const decoded = jpeg.decode(jpegBytes, {
+// Make ONE large, unmarked close-up with a coordinate grid. The coordinates
+// describe positions within this crop, not positions within the original frame.
+// Grid numbers 0-100 increase left-to-right and top-to-bottom.
+function makeGridImage(image: Buffer, estimate: { cx: number; cy: number; diameter: number }):
+  { jpegBytes: Buffer; crop: Crop } {
+  const decoded = jpeg.decode(image, {
     useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20,
   });
-  const { width: w, height: h, data } = decoded;
-  const tileSize = 384;
-  const outW = tileSize * 3;
-  const outH = tileSize * 3;
-  const out = Buffer.alloc(outW * outH * 4, 255);
+  const { width, height, data } = decoded;
+  const side = Math.min(width, height, Math.max(width * 0.43, estimate.diameter * width * 2.5));
+  const left = clamp(estimate.cx * width - side / 2, 0, width - side);
+  const top = clamp(estimate.cy * height - side / 2, 0, height - side);
+  const pictureSize = 720;
+  const margin = 40;
+  const outSize = pictureSize + margin;
+  const out = Buffer.alloc(outSize * outSize * 4, 255);
 
-  // Keep the entire rim and all nine possible circles visible, even if the
-  // first-pass estimate is off. Square crop is defined in ORIGINAL pixels.
-  const side = Math.min(w, h, Math.max(w * 0.46, initial.diameter * w * 2.8));
-  const midX = initial.cx * w;
-  const midY = initial.cy * h;
-  const left = clamp(midX - side / 2, 0, w - side);
-  const top = clamp(midY - side / 2, 0, h - side);
-  const scale = tileSize / side;
-
+  function pixel(x: number, y: number, r: number, g: number, b: number): void {
+    if (x < 0 || x >= outSize || y < 0 || y >= outSize) return;
+    const i = (y * outSize + x) * 4;
+    out[i] = r; out[i + 1] = g; out[i + 2] = b; out[i + 3] = 255;
+  }
   const glyphs: Record<string, string[]> = {
+    "0": ["111", "101", "101", "101", "111"],
     "1": ["010", "110", "010", "010", "111"],
     "2": ["111", "001", "111", "100", "111"],
     "3": ["111", "001", "111", "001", "111"],
@@ -110,101 +112,95 @@ function makeComparison(jpegBytes: Buffer, candidates: Candidate[], initial: Can
     "8": ["111", "101", "111", "101", "111"],
     "9": ["111", "101", "111", "001", "111"],
   };
-
-  for (let i = 0; i < 9; i++) {
-    const ox = (i % 3) * tileSize;
-    const oy = Math.floor(i / 3) * tileSize;
-    const circle = candidates[i];
-    const cx = (circle.cx * w - left) * scale;
-    const cy = (circle.cy * h - top) * scale;
-    const radius = circle.diameter * w * scale / 2;
-    for (let y = 0; y < tileSize; y++) {
-      const sy = clamp(Math.floor(top + (y + 0.5) / scale), 0, h - 1);
-      for (let x = 0; x < tileSize; x++) {
-        const sx = clamp(Math.floor(left + (x + 0.5) / scale), 0, w - 1);
-        const src = (sy * w + sx) * 4;
-        const dst = ((oy + y) * outW + ox + x) * 4;
-        const distance = Math.hypot(x - cx, y - cy);
-        const isRing = Math.abs(distance - radius) <= 2;
-        const isCross = (Math.abs(x - cx) < 1 && Math.abs(y - cy) < 8) ||
-          (Math.abs(y - cy) < 1 && Math.abs(x - cx) < 8);
-        if (isRing || isCross) {
-          out[dst] = 255; out[dst + 1] = 65; out[dst + 2] = 0;
-        } else {
-          out[dst] = data[src];
-          out[dst + 1] = data[src + 1];
-          out[dst + 2] = data[src + 2];
-        }
-        out[dst + 3] = 255;
-      }
-    }
-    for (let y = 0; y < 46; y++) {
-      for (let x = 0; x < 42; x++) {
-        const dst = ((oy + y) * outW + ox + x) * 4;
-        out[dst] = 0; out[dst + 1] = 0; out[dst + 2] = 0;
-      }
-    }
-    const glyph = glyphs[String(i + 1)];
-    for (let gy = 0; gy < 5; gy++) {
-      for (let gx = 0; gx < 3; gx++) {
+  function number(value: number, x: number, y: number): void {
+    const text = String(value);
+    const scale = 2;
+    for (let k = 0; k < text.length; k++) {
+      const glyph = glyphs[text[k]];
+      for (let gy = 0; gy < 5; gy++) for (let gx = 0; gx < 3; gx++) {
         if (glyph[gy][gx] !== "1") continue;
-        for (let yy = 0; yy < 6; yy++) {
-          for (let xx = 0; xx < 6; xx++) {
-            const dst = ((oy + 7 + gy * 6 + yy) * outW + ox + 10 + gx * 6 + xx) * 4;
-            out[dst] = 255; out[dst + 1] = 255; out[dst + 2] = 255;
-          }
+        for (let dy = 0; dy < scale; dy++) for (let dx = 0; dx < scale; dx++) {
+          pixel(x + k * 8 + gx * scale + dx, y + gy * scale + dy, 0, 0, 0);
         }
       }
     }
   }
-  console.log("Rim candidate crop:", { left, top, side, initial });
-  return Buffer.from(jpeg.encode({ data: out, width: outW, height: outH }, 88).data);
-}
 
-type DetectionResult = { rim: Rim; comparisonImageBase64?: string };
+  // Enlarged crop: copy the actual source pixels, not a generated picture.
+  for (let y = 0; y < pictureSize; y++) {
+    const sy = clamp(Math.floor(top + (y + 0.5) * side / pictureSize), 0, height - 1);
+    for (let x = 0; x < pictureSize; x++) {
+      const sx = clamp(Math.floor(left + (x + 0.5) * side / pictureSize), 0, width - 1);
+      const si = (sy * width + sx) * 4;
+      pixel(x + margin, y + margin, data[si], data[si + 1], data[si + 2]);
+    }
+  }
+
+  // Thin, low-opacity lines so metal rim edges remain visible. Numbered every
+  // 10 units; GPT can interpolate to single units between grid lines.
+  for (let step = 0; step <= 10; step++) {
+    const at = margin + Math.round(step * pictureSize / 10);
+    const v = step * 10;
+    number(v, Math.max(1, at - (v === 100 ? 11 : v >= 10 ? 7 : 3)), 10);
+    number(v, 5, Math.min(outSize - 12, at - 5));
+    for (let p = margin; p < outSize; p++) {
+      for (const [x, y] of [[at, p], [p, at]]) {
+        if (x >= outSize || y >= outSize) continue;
+        const i = (y * outSize + x) * 4;
+        // Mix 25% cyan into original pixels, rather than obscuring the rim.
+        out[i] = Math.round(out[i] * 0.75);
+        out[i + 1] = Math.round(out[i + 1] * 0.75 + 170 * 0.25);
+        out[i + 2] = Math.round(out[i + 2] * 0.75 + 255 * 0.25);
+      }
+    }
+  }
+  return {
+    jpegBytes: Buffer.from(jpeg.encode({ data: out, width: outSize, height: outSize }, 90).data),
+    crop: { left, top, side, width, height },
+  };
+}
 
 async function locateRim(apiKey: string, image: Buffer): Promise<DetectionResult> {
   const initial = await askVision(
     apiKey,
     image,
-    `You are examining a basketball hoop from DIRECTLY UNDERNEATH, looking upward. Identify the rigid METAL RING where the net attaches, not the net, backboard, or support. Give a rough circle centered on the metal rim. Coordinates are fractions of the full image; diameter is the horizontal metal-ring diameter divided by image width. Return ONLY JSON {"found":true,"cx":0.5,"cy":0.3,"diameter":0.2} or {"found":false}. These are approximate estimates, not precise measurements.`,
-    "Estimate the center and horizontal diameter of the foreground METAL basketball rim."
+    `Locate the basketball hoop's rigid metal rim (the ring to which the net is attached), not the hanging net. Give only a rough position and horizontal size, normalized to the entire image. Return JSON {"found":true,"cx":0.5,"cy":0.3,"diameter":0.2} or {"found":false}. The numeric values shown are FORMAT EXAMPLES, not answers.`,
+    "Where is the rigid metal basketball rim? Give a rough center and horizontal diameter."
   );
   if (initial.found !== true || !unit(initial.cx) || !unit(initial.cy) ||
-      !unit(initial.diameter) || initial.diameter <= 0) return { rim: { found: false } };
-
-  // Rows vary diameter; columns vary horizontal center.
-  // A separate visual up/same/down choice refines vertical position.
-  const candidates: Candidate[] = [];
-  for (const dd of [-0.045, 0, 0.045]) {
-    for (const dx of [-0.055, 0, 0.055]) {
-      candidates.push({
-        cx: clamp(initial.cx + dx, 0.01, 0.99),
-        cy: initial.cy,
-        diameter: clamp(initial.diameter + dd, 0.02, 0.95),
-      });
-    }
-  }
-  const sheet = makeComparison(image, candidates, { cx: initial.cx, cy: initial.cy, diameter: initial.diameter });
-  const selection = await askVision(
-    apiKey,
-    sheet,
-    `You are evaluating nine ENLARGED CLOSE-UPS of the SAME basketball-hoop photo, arranged in a 3x3 grid. Each tile shows exactly the same cropped region. Each tile has a unique number 1 through 9 and an ORANGE circle. The target is the rigid METAL RING where the net attaches, NOT the hanging net or backboard. Compare the ACTUAL DRAWN orange circles against the physical metal ring. The best circle should be centered on the rigid metal ring and its left and right edges should meet the metal ring, not the hanging net. Do not automatically prefer the middle option. Choose the ONE numbered tile whose orange circle best matches the metal ring's center and outer horizontal width. Also decide whether its center needs to move UP, DOWN, or STAY at the same vertical level to match the ring. Return ONLY JSON {"choice":5,"vertical":"same"}. choice must be an integer 1-9; vertical must be "up", "same", or "down". Do not output coordinates.`,
-    "Look at the orange circles actually drawn in the nine ENLARGED numbered photos. Which one visually fits the metal basketball ring best? Is its center too high, too low, or correct vertically?"
-  );
-  const choice = selection.choice;
-  const vertical = selection.vertical;
-  if (!Number.isInteger(choice) || typeof choice !== "number" || choice < 1 || choice > 9 ||
-      (vertical !== "up" && vertical !== "same" && vertical !== "down")) {
-    console.error("Invalid visual selection", selection);
+      !unit(initial.diameter) || initial.diameter <= 0) {
     return { rim: { found: false } };
   }
-  const chosen = candidates[choice - 1];
-  const cy = clamp(chosen.cy + (vertical === "up" ? -0.025 : vertical === "down" ? 0.025 : 0), 0, 1);
-  console.log("Rim visual selection:", { initial, choice, vertical, final: { ...chosen, cy } });
+
+  const { jpegBytes, crop } = makeGridImage(image, {
+    cx: initial.cx, cy: initial.cy, diameter: initial.diameter,
+  });
+  const edges = await askVision(
+    apiKey,
+    jpegBytes,
+    `You are looking at ONE enlarged real photograph of a basketball hoop, overlaid with a cyan coordinate grid. Grid coordinates run from 0 to 100 horizontally (LEFT to RIGHT) and 0 to 100 vertically (TOP to BOTTOM), with 10-unit grid lines. The labels along the top give X; labels along the left give Y. Locate the RIGID METAL RIM to which the net attaches, NOT the hanging net, backboard, or a shadow. Identify four extrema of the METAL RIM: leftmost metal-ring point X, rightmost metal-ring point X, topmost metal-ring point Y, and bottommost metal-ring point Y. Estimate positions between the grid lines as precisely as possible. The metal rim is a ring seen in perspective, so its visible outline may be elliptical. Do not include the hanging net in its vertical extent. Return ONLY JSON {"found":true,"left":25,"right":55,"top":25,"bottom":40} or {"found":false}. These numbers are FORMAT EXAMPLES, not answers.`,
+    "Read the four outermost metal RIM edges against the coordinate grid. What are left, right, top, and bottom on the 0–100 grid? Ignore the net."
+  );
+  const valid = (v: unknown): v is number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100;
+  if (edges.found !== true || !valid(edges.left) || !valid(edges.right) ||
+      !valid(edges.top) || !valid(edges.bottom) ||
+      edges.right <= edges.left || edges.bottom <= edges.top) {
+    console.error("Invalid rim grid edges:", edges);
+    return { rim: { found: false }, comparisonImageBase64: jpegBytes.toString("base64") };
+  }
+
+  const leftPx = crop.left + edges.left / 100 * crop.side;
+  const rightPx = crop.left + edges.right / 100 * crop.side;
+  const topPx = crop.top + edges.top / 100 * crop.side;
+  const bottomPx = crop.top + edges.bottom / 100 * crop.side;
+  const cx = (leftPx + rightPx) / 2 / crop.width;
+  const cy = (topPx + bottomPx) / 2 / crop.height;
+  const diameter = (rightPx - leftPx) / crop.width;
+  console.log("Rim grid measurement:", { initial, crop, edges, final: { cx, cy, diameter } });
   return {
-    rim: { found: true, cx: chosen.cx, cy, diameter: chosen.diameter },
-    comparisonImageBase64: sheet.toString("base64"),
+    rim: { found: true, cx, cy, diameter },
+    comparisonImageBase64: jpegBytes.toString("base64"),
   };
 }
 
