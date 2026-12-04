@@ -1,14 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
-import sharp from "sharp";
 import cbor from "cbor";
 
 export const runtime = "nodejs";
 
-const MODEL = "gpt-4o-mini";
+const MODEL = "gpt-4o";
 const MAX_IMAGE_BYTES = 1_500_000;
-const INSTRUCTIONS = `You are locating the rigid METAL basketball hoop RING, NOT the hanging net. The rim is the solid oval/ellipse at the TOP of the net, directly beneath and in front of the backboard. In an upward-looking camera view the rim can be nearly edge-on. NEVER mark the narrow bottom opening of the net, its dangling cords, or the empty space below the net. Return JSON only: {"found":true,"cx":0.5,"cy":0.3,"diameter":0.15} or {"found":false}. cx and cy are the center of the METAL RING normalized to the supplied image width and height. diameter is the visible HORIZONTAL width of the metal ring divided by image width. If the metal ring is not identifiable, found=false. Do not guess a net position.`;
+const INSTRUCTIONS = `You are a precise visual locator for basketball hoop hardware. The camera is looking UP from beneath the basket. Locate the rigid METAL basketball RIM: the horizontal circular steel ring that the hanging net is attached to. From below, the ring appears as a flattened oval near the very TOP of the net, just under the backboard. Do NOT locate the net's middle, narrow bottom opening, dangling cords, or the empty space below the net. Other basketball hoops in the distant background are not the target; use the large foreground hoop. Determine the leftmost and rightmost visible points of the metal ring and its vertical center. The ring width is the horizontal distance between its leftmost and rightmost metal points. Return only JSON {"found":true,"cx":0.5,"cy":0.3,"diameter":0.15} or {"found":false}. cx and cy must be the metal ring center as fractions of the FULL input image width and height, and diameter must be its horizontal metal ring width divided by FULL image width. If you cannot see the actual metal ring, return found=false. Never invent coordinates.`;
 
 function sha256(data: Buffer | string): Buffer {
   return createHash("sha256").update(data).digest();
@@ -26,7 +25,7 @@ function decodeBase64(value: string): Buffer {
 type Rim = { found: true; cx: number; cy: number; diameter: number } | { found: false };
 async function locateRim(apiKey: string, jpeg: Buffer, instruction: string): Promise<Rim> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 25000);
+  const timeout = setTimeout(() => controller.abort(), 45000);
   let response: Response;
   try {
     response = await fetch("https://api.openai.com/v1/chat/completions", {
@@ -129,35 +128,11 @@ export async function POST(request: NextRequest) {
     if (consumeError) return errorResponse("Authentication unavailable.", 503);
     if (consumed !== true) return errorResponse("Challenge expired or already used.", 403);
 
-    // Pass 1: find an approximate metal rim location in the full frame.
-    const coarse = await locateRim(apiKey, image,
-      "Find the metal RING at the TOP of the net, not the bottom of the net. Give an approximate center and horizontal width.");
-    if (!coarse.found) return NextResponse.json({ found: false }, { headers: { "Cache-Control": "no-store" } });
-
-    // Pass 2: crop around the candidate, biased upward to include the actual rim even if
-    // the first pass mistakenly centered on the hanging net. The crop is enlarged for vision.
-    const metadata = await sharp(image).metadata();
-    const width = metadata.width || 0, height = metadata.height || 0;
-    if (width < 100 || height < 100) return errorResponse("Invalid image dimensions.", 400);
-    const candidateX = coarse.cx * width;
-    const candidateY = coarse.cy * height;
-    const ringWidth = Math.max(30, coarse.diameter * width);
-    const cropWidth = Math.min(width, Math.max(ringWidth * 4, width * 0.38));
-    const cropHeight = Math.min(height, Math.max(ringWidth * 5, height * 0.35));
-    const left = Math.max(0, Math.min(width - cropWidth, candidateX - cropWidth / 2));
-    const top = Math.max(0, Math.min(height - cropHeight, candidateY - cropHeight * 0.68));
-    const region = { left: Math.floor(left), top: Math.floor(top),
-      width: Math.min(width - Math.floor(left), Math.max(1, Math.floor(cropWidth))),
-      height: Math.min(height - Math.floor(top), Math.max(1, Math.floor(cropHeight))) };
-    const cropped = await sharp(image).extract(region).resize({ width: 1200, withoutEnlargement: false }).jpeg({ quality: 88 }).toBuffer();
-    const refined = await locateRim(apiKey, cropped,
-      "This is a magnified crop near a basketball hoop. Identify ONLY the rigid metal rim where the net is attached. The bottom of the net is NOT the rim. Return coordinates relative to THIS CROP.");
-    if (!refined.found) return NextResponse.json({ found: false }, { headers: { "Cache-Control": "no-store" } });
-
-    const cx = (region.left + refined.cx * region.width) / width;
-    const cy = (region.top + refined.cy * region.height) / height;
-    const diameter = (refined.diameter * region.width) / width;
-    return NextResponse.json({ found: true, cx, cy, diameter }, { headers: { "Cache-Control": "no-store" } });
+    // Single high-detail image request. No native image-processing dependencies.
+    // The returned coordinates remain estimates and must be visually verified.
+    const rim = await locateRim(apiKey, image,
+      "Locate the large foreground basket's rigid metal ring, immediately above the hanging net. Return its center and visible horizontal width in normalized FULL-frame coordinates. Ignore the distant hoop.");
+    return NextResponse.json(rim, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("Rim detection error:", error);
     return errorResponse("Unable to detect rim.", 500);
