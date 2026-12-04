@@ -3,7 +3,7 @@ import { createHash, createPublicKey, verify } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import jpeg from "jpeg-js";
 import cbor from "cbor";
-import cv from "@techstark/opencv-js";
+import cvModule from "@techstark/opencv-js";
 
 export const runtime = "nodejs";
 export const maxDuration = 300; // Image editing can take substantially longer than vision calls.
@@ -57,12 +57,47 @@ async function editRim(apiKey: string, input: Buffer): Promise<Buffer> {
   return Buffer.from(b64, "base64");
 }
 
+// OpenCV 5 exposes a Promise until its WebAssembly runtime is ready.
+// Older releases expose a module initialized by onRuntimeInitialized.
+// Cache the readiness check across requests in the same Vercel worker.
+let openCvReady: Promise<any> | undefined;
+function getOpenCv(): Promise<any> {
+  if (!openCvReady) {
+    openCvReady = (async () => {
+      const module: any = cvModule;
+      if (module instanceof Promise) {
+        const ready: any = await module;
+        if (!ready?.Mat) throw new Error("OpenCV promise resolved without Mat");
+        return ready;
+      }
+      if (module?.Mat) return module;
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("OpenCV runtime initialization timed out")), 20000);
+        module.onRuntimeInitialized = () => {
+          clearTimeout(timeout);
+          resolve();
+        };
+        if (module.Mat) {
+          clearTimeout(timeout);
+          resolve();
+        }
+      });
+      if (!module.Mat) throw new Error("OpenCV runtime initialized without Mat");
+      return module;
+    })().catch((error) => {
+      openCvReady = undefined;
+      throw error;
+    });
+  }
+  return openCvReady;
+}
+
 // OpenCV ORB features match unchanged details in the original and generated image.
 // RANSAC estimates the transformation; reject low-confidence registrations.
 async function alignAndMeasure(original: Buffer, edited: Buffer): Promise<{
   rim: Rim; comparisonImageBase64: string;
 }> {
-  if (!cv.Mat) throw new Error("OpenCV is not initialized");
+  const cv = await getOpenCv();
   const src = jpeg.decode(original, { useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20 });
   const dst = jpeg.decode(edited, { useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20 });
   const resources: any[] = [];
