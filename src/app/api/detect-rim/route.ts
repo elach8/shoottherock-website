@@ -7,7 +7,13 @@ export const runtime = "nodejs";
 
 const MODEL = "gpt-4o";
 const MAX_IMAGE_BYTES = 1_500_000;
-const INSTRUCTIONS = `You are a precise visual locator for basketball hoop hardware. The camera is looking UP from beneath the basket. Locate the rigid METAL basketball RIM: the horizontal circular steel ring that the hanging net is attached to. From below, the ring appears as a flattened oval near the very TOP of the net, just under the backboard. Do NOT locate the net's middle, narrow bottom opening, dangling cords, or the empty space below the net. Other basketball hoops in the distant background are not the target; use the large foreground hoop. Determine the leftmost and rightmost visible points of the metal ring and its vertical center. The ring width is the horizontal distance between its leftmost and rightmost metal points. Return only JSON {"found":true,"cx":0.5,"cy":0.3,"diameter":0.15} or {"found":false}. cx and cy must be the metal ring center as fractions of the FULL input image width and height, and diameter must be its horizontal metal ring width divided by FULL image width. If you cannot see the actual metal ring, return found=false. Never invent coordinates.`;
+const INSTRUCTIONS = `You are locating the physical metal basketball rim in a frame filmed from a phone placed DIRECTLY UNDER the basket and pointed UPWARD toward the sky. This is an UNDERSIDE view, not the familiar sideline view of a hoop.
+
+TARGET: the LARGE FOREGROUND basket, not any small distant hoop. Find the rigid circular steel ring where the net attaches. In this underside perspective, the ring can visually ENCIRCLE the UPPER NETTING: net cords may be visible INSIDE the ring's outline. Do not assume that the ring must be above every visible net strand. The net is hanging down toward the camera, so conventional top/bottom visual assumptions are unreliable.
+
+Distinguish the ring from: (1) the dark mounting bracket on the backboard, (2) the straight lower edge of the backboard, (3) the narrow gathered opening at the free end of the net, and (4) net cords themselves. Locate the left and right metal sides of the ring and estimate the geometric center of that SAME ring. The horizontal diameter is the distance between its leftmost and rightmost metal points, not the net's width. Do not put the center on the mounting bracket.
+
+Return only JSON: {"found":true,"cx":0.5,"cy":0.3,"diameter":0.15} or {"found":false}. cx and cy are the metal ring center divided by FULL IMAGE width and height, respectively; diameter is the visible horizontal ring width divided by FULL IMAGE width. Origin is the top-left corner (x increases right, y increases DOWN). If the ring itself cannot be reliably identified, return found=false rather than guess.`;
 
 function sha256(data: Buffer | string): Buffer {
   return createHash("sha256").update(data).digest();
@@ -131,7 +137,7 @@ export async function POST(request: NextRequest) {
     // Single high-detail image request. No native image-processing dependencies.
     // The returned coordinates remain estimates and must be visually verified.
     const rim = await locateRim(apiKey, image,
-      "Locate the large foreground basket's rigid metal ring, immediately above the hanging net. Return its center and visible horizontal width in normalized FULL-frame coordinates. Ignore the distant hoop.");
+      "The phone is beneath the basket looking up. Find the actual metal circular ring that can surround net cords in this view; do NOT select the backboard bracket or simply the visually highest part of the net. Report the ring center and horizontal diameter in normalized FULL-frame coordinates.");
     return NextResponse.json(rim, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("Rim detection error:", error);
