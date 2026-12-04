@@ -78,130 +78,103 @@ function clamp(value: number, low: number, high: number): number {
   return Math.min(high, Math.max(low, value));
 }
 
-// Make ONE large, unmarked close-up with a coordinate grid. The coordinates
-// describe positions within this crop, not positions within the original frame.
-// Grid numbers 0-100 increase left-to-right and top-to-bottom.
-function makeGridImage(image: Buffer, estimate: { cx: number; cy: number; diameter: number }):
+// Show GPT only the original pixels of the hoop, enlarged, with NO grid,
+// labels, circles, or example coordinates that could bias the answer.
+function makeCloseup(image: Buffer, estimate: { cx: number; cy: number; diameter: number }):
   { jpegBytes: Buffer; crop: Crop } {
   const decoded = jpeg.decode(image, {
     useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 20,
   });
   const { width, height, data } = decoded;
-  const side = Math.min(width, height, Math.max(width * 0.43, estimate.diameter * width * 2.5));
+  // Generous square crop: leave room for an imperfect first estimate.
+  const side = Math.min(width, height, Math.max(width * 0.50, estimate.diameter * width * 3));
   const left = clamp(estimate.cx * width - side / 2, 0, width - side);
   const top = clamp(estimate.cy * height - side / 2, 0, height - side);
-  const pictureSize = 720;
-  const margin = 40;
-  const outSize = pictureSize + margin;
-  const out = Buffer.alloc(outSize * outSize * 4, 255);
-
-  function pixel(x: number, y: number, r: number, g: number, b: number): void {
-    if (x < 0 || x >= outSize || y < 0 || y >= outSize) return;
-    const i = (y * outSize + x) * 4;
-    out[i] = r; out[i + 1] = g; out[i + 2] = b; out[i + 3] = 255;
-  }
-  const glyphs: Record<string, string[]> = {
-    "0": ["111", "101", "101", "101", "111"],
-    "1": ["010", "110", "010", "010", "111"],
-    "2": ["111", "001", "111", "100", "111"],
-    "3": ["111", "001", "111", "001", "111"],
-    "4": ["101", "101", "111", "001", "001"],
-    "5": ["111", "100", "111", "001", "111"],
-    "6": ["111", "100", "111", "101", "111"],
-    "7": ["111", "001", "001", "001", "001"],
-    "8": ["111", "101", "111", "101", "111"],
-    "9": ["111", "101", "111", "001", "111"],
-  };
-  function number(value: number, x: number, y: number): void {
-    const text = String(value);
-    const scale = 2;
-    for (let k = 0; k < text.length; k++) {
-      const glyph = glyphs[text[k]];
-      for (let gy = 0; gy < 5; gy++) for (let gx = 0; gx < 3; gx++) {
-        if (glyph[gy][gx] !== "1") continue;
-        for (let dy = 0; dy < scale; dy++) for (let dx = 0; dx < scale; dx++) {
-          pixel(x + k * 8 + gx * scale + dx, y + gy * scale + dy, 0, 0, 0);
-        }
-      }
-    }
-  }
-
-  // Enlarged crop: copy the actual source pixels, not a generated picture.
-  for (let y = 0; y < pictureSize; y++) {
-    const sy = clamp(Math.floor(top + (y + 0.5) * side / pictureSize), 0, height - 1);
-    for (let x = 0; x < pictureSize; x++) {
-      const sx = clamp(Math.floor(left + (x + 0.5) * side / pictureSize), 0, width - 1);
-      const si = (sy * width + sx) * 4;
-      pixel(x + margin, y + margin, data[si], data[si + 1], data[si + 2]);
-    }
-  }
-
-  // Thin, low-opacity lines so metal rim edges remain visible. Numbered every
-  // 10 units; GPT can interpolate to single units between grid lines.
-  for (let step = 0; step <= 10; step++) {
-    const at = margin + Math.round(step * pictureSize / 10);
-    const v = step * 10;
-    number(v, Math.max(1, at - (v === 100 ? 11 : v >= 10 ? 7 : 3)), 10);
-    number(v, 5, Math.min(outSize - 12, at - 5));
-    for (let p = margin; p < outSize; p++) {
-      for (const [x, y] of [[at, p], [p, at]]) {
-        if (x >= outSize || y >= outSize) continue;
-        const i = (y * outSize + x) * 4;
-        // Mix 25% cyan into original pixels, rather than obscuring the rim.
-        out[i] = Math.round(out[i] * 0.75);
-        out[i + 1] = Math.round(out[i + 1] * 0.75 + 170 * 0.25);
-        out[i + 2] = Math.round(out[i + 2] * 0.75 + 255 * 0.25);
-      }
+  const size = 900;
+  const out = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const sy = clamp(Math.floor(top + (y + 0.5) * side / size), 0, height - 1);
+    for (let x = 0; x < size; x++) {
+      const sx = clamp(Math.floor(left + (x + 0.5) * side / size), 0, width - 1);
+      const source = (sy * width + sx) * 4;
+      const dest = (y * size + x) * 4;
+      out[dest] = data[source];
+      out[dest + 1] = data[source + 1];
+      out[dest + 2] = data[source + 2];
+      out[dest + 3] = 255;
     }
   }
   return {
-    jpegBytes: Buffer.from(jpeg.encode({ data: out, width: outSize, height: outSize }, 90).data),
+    jpegBytes: Buffer.from(jpeg.encode({ data: out, width: size, height: size }, 92).data),
     crop: { left, top, side, width, height },
   };
+}
+
+type Point = { x: number; y: number };
+function point(value: unknown): value is Point {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const p = value as Record<string, unknown>;
+  return typeof p.x === "number" && Number.isFinite(p.x) && p.x >= 0 && p.x <= 1000 &&
+    typeof p.y === "number" && Number.isFinite(p.y) && p.y >= 0 && p.y <= 1000;
 }
 
 async function locateRim(apiKey: string, image: Buffer): Promise<DetectionResult> {
   const initial = await askVision(
     apiKey,
     image,
-    `Locate the basketball hoop's rigid metal rim (the ring to which the net is attached), not the hanging net. Give only a rough position and horizontal size, normalized to the entire image. Return JSON {"found":true,"cx":0.5,"cy":0.3,"diameter":0.2} or {"found":false}. The numeric values shown are FORMAT EXAMPLES, not answers.`,
-    "Where is the rigid metal basketball rim? Give a rough center and horizontal diameter."
+    `Find the basketball hoop's rigid metal ring that holds the net, not the net itself. Return JSON with found (boolean) and, when found, cx, cy, diameter (numbers normalized 0 to 1 relative to the entire image). This is only a ROUGH crop locator. Do not use default or example values.`,
+    "Locate the metal basketball rim so it can be cropped and enlarged."
   );
   if (initial.found !== true || !unit(initial.cx) || !unit(initial.cy) ||
       !unit(initial.diameter) || initial.diameter <= 0) {
     return { rim: { found: false } };
   }
 
-  const { jpegBytes, crop } = makeGridImage(image, {
+  const { jpegBytes, crop } = makeCloseup(image, {
     cx: initial.cx, cy: initial.cy, diameter: initial.diameter,
   });
-  const edges = await askVision(
+  const measured = await askVision(
     apiKey,
     jpegBytes,
-    `You are looking at ONE enlarged real photograph of a basketball hoop, overlaid with a cyan coordinate grid. Grid coordinates run from 0 to 100 horizontally (LEFT to RIGHT) and 0 to 100 vertically (TOP to BOTTOM), with 10-unit grid lines. The labels along the top give X; labels along the left give Y. Locate the RIGID METAL RIM to which the net attaches, NOT the hanging net, backboard, or a shadow. Identify four extrema of the METAL RIM: leftmost metal-ring point X, rightmost metal-ring point X, topmost metal-ring point Y, and bottommost metal-ring point Y. Estimate positions between the grid lines as precisely as possible. The metal rim is a ring seen in perspective, so its visible outline may be elliptical. Do not include the hanging net in its vertical extent. Return ONLY JSON {"found":true,"left":25,"right":55,"top":25,"bottom":40} or {"found":false}. These numbers are FORMAT EXAMPLES, not answers.`,
-    "Read the four outermost metal RIM edges against the coordinate grid. What are left, right, top, and bottom on the 0–100 grid? Ignore the net."
+    `This is one unmarked, enlarged 900 by 900 pixel photograph of a basketball hoop.
+Identify the actual rigid METAL RING that supports the hanging net. Ignore the net strands, backboard, and support.
+Report four distinct points on the visible METAL RING:
+- left: the leftmost point on the metal ring's outer silhouette
+- right: the rightmost point on the metal ring's outer silhouette
+- top: the highest visible point on the metal ring's outline
+- bottom: the lowest visible point on the metal ring's outline, NOT the bottom of the net
+Each point has x and y, measured in the 900 by 900 image: x increases from left to right and y increases from top to bottom.
+Return only JSON with keys found, left, right, top, bottom. Each point must be an object with numeric x and y. Do not copy example values or assume the rim is centered. If the metal ring cannot be distinguished, return found false.`,
+    "Find four visible extremal points on the rigid metal hoop, not the net. Give their exact x,y pixel locations in this enlarged 900x900 photo."
   );
-  const valid = (v: unknown): v is number =>
-    typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100;
-  if (edges.found !== true || !valid(edges.left) || !valid(edges.right) ||
-      !valid(edges.top) || !valid(edges.bottom) ||
-      edges.right <= edges.left || edges.bottom <= edges.top) {
-    console.error("Invalid rim grid edges:", edges);
+  // Permit a little out-of-bounds numerical noise, but never accept a
+  // structurally invalid result as a plausible-looking circle.
+  const valid = (v: unknown): v is { x: number; y: number } =>
+    point(v) && v.x <= 900 && v.y <= 900;
+  if (measured.found !== true || !valid(measured.left) || !valid(measured.right) ||
+      !valid(measured.top) || !valid(measured.bottom)) {
+    console.error("Rim point measurement invalid:", measured);
+    return { rim: { found: false }, comparisonImageBase64: jpegBytes.toString("base64") };
+  }
+  const left = measured.left, right = measured.right;
+  const top = measured.top, bottom = measured.bottom;
+  const horizontalWidth = right.x - left.x;
+  const verticalHeight = bottom.y - top.y;
+  if (horizontalWidth < 20 || verticalHeight < 5 ||
+      horizontalWidth > 650 || verticalHeight > horizontalWidth * 1.5 ||
+      Math.abs(left.y - right.y) > horizontalWidth) {
+    console.error("Rim point geometry implausible:", measured);
     return { rim: { found: false }, comparisonImageBase64: jpegBytes.toString("base64") };
   }
 
-  const leftPx = crop.left + edges.left / 100 * crop.side;
-  const rightPx = crop.left + edges.right / 100 * crop.side;
-  const topPx = crop.top + edges.top / 100 * crop.side;
-  const bottomPx = crop.top + edges.bottom / 100 * crop.side;
-  const cx = (leftPx + rightPx) / 2 / crop.width;
-  const cy = (topPx + bottomPx) / 2 / crop.height;
-  const diameter = (rightPx - leftPx) / crop.width;
-  console.log("Rim grid measurement:", { initial, crop, edges, final: { cx, cy, diameter } });
-  return {
-    rim: { found: true, cx, cy, diameter },
-    comparisonImageBase64: jpegBytes.toString("base64"),
-  };
+  const centerXInCrop = (left.x + right.x) / 2;
+  const centerYInCrop = (top.y + bottom.y) / 2;
+  const cx = (crop.left + centerXInCrop / 900 * crop.side) / crop.width;
+  const cy = (crop.top + centerYInCrop / 900 * crop.side) / crop.height;
+  const diameter = (horizontalWidth / 900 * crop.side) / crop.width;
+  const rim: Rim = { found: true, cx, cy, diameter };
+  console.log("Rim unmarked point measurement:", { initial, crop, points: measured, final: rim });
+  return { rim, comparisonImageBase64: jpegBytes.toString("base64") };
 }
 
 export async function POST(request: NextRequest) {
