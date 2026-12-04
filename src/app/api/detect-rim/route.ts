@@ -154,7 +154,9 @@ function makeComparison(jpegBytes: Buffer, candidates: Candidate[]): Buffer {
   return Buffer.from(jpeg.encode({ data: out, width: outW, height: outH }, 85).data);
 }
 
-async function locateRim(apiKey: string, image: Buffer): Promise<Rim> {
+type DetectionResult = { rim: Rim; comparisonImageBase64?: string };
+
+async function locateRim(apiKey: string, image: Buffer): Promise<DetectionResult> {
   const initial = await askVision(
     apiKey,
     image,
@@ -162,7 +164,7 @@ async function locateRim(apiKey: string, image: Buffer): Promise<Rim> {
     "Estimate the center and horizontal diameter of the foreground METAL basketball rim."
   );
   if (initial.found !== true || !unit(initial.cx) || !unit(initial.cy) ||
-      !unit(initial.diameter) || initial.diameter <= 0) return { found: false };
+      !unit(initial.diameter) || initial.diameter <= 0) return { rim: { found: false } };
 
   // Rows vary diameter; columns vary horizontal center.
   // A separate visual up/same/down choice refines vertical position.
@@ -188,12 +190,15 @@ async function locateRim(apiKey: string, image: Buffer): Promise<Rim> {
   if (!Number.isInteger(choice) || typeof choice !== "number" || choice < 1 || choice > 9 ||
       (vertical !== "up" && vertical !== "same" && vertical !== "down")) {
     console.error("Invalid visual selection", selection);
-    return { found: false };
+    return { rim: { found: false } };
   }
   const chosen = candidates[choice - 1];
   const cy = clamp(chosen.cy + (vertical === "up" ? -0.025 : vertical === "down" ? 0.025 : 0), 0, 1);
   console.log("Rim visual selection:", { initial, choice, vertical, final: { ...chosen, cy } });
-  return { found: true, cx: chosen.cx, cy, diameter: chosen.diameter };
+  return {
+    rim: { found: true, cx: chosen.cx, cy, diameter: chosen.diameter },
+    comparisonImageBase64: sheet.toString("base64"),
+  };
 }
 
 export async function POST(request: NextRequest) {
@@ -260,8 +265,11 @@ export async function POST(request: NextRequest) {
     if (consumeError) return errorResponse("Authentication unavailable.", 503);
     if (consumed !== true) return errorResponse("Challenge expired or already used.", 403);
 
-    const rim = await locateRim(apiKey, image);
-    return NextResponse.json(rim, { headers: { "Cache-Control": "no-store" } });
+    const detection = await locateRim(apiKey, image);
+    return NextResponse.json(
+      { ...detection.rim, comparisonImageBase64: detection.comparisonImageBase64 },
+      { headers: { "Cache-Control": "no-store" } }
+    );
   } catch (error) {
     console.error("Rim detection error:", error);
     return errorResponse("Unable to detect rim.", 500);
