@@ -10,7 +10,7 @@ export const maxDuration = 300; // Image editing can take substantially longer t
 
 const MAX_IMAGE_BYTES = 1_500_000;
 
-type Rim = { found: true; cx: number; cy: number; diameter: number } | { found: false };
+type Rim = { found: true; cx: number; cy: number; diameter: number; ellipseWidth: number; ellipseHeight: number; ellipseAngle: number } | { found: false };
 
 function sha256(data: Buffer | string): Buffer {
   return createHash("sha256").update(data).digest();
@@ -92,6 +92,60 @@ function getOpenCv(): Promise<any> {
   return openCvReady;
 }
 
+// Fit a near-circular ellipse to mapped green pixels, including partial arcs.
+// All optimization coordinates are isotropic (original image pixels / span).
+function fitRimEllipse(green: {x:number;y:number}[]) {
+  const quant = (v:number[], p:number) => v.sort((a,b)=>a-b)[Math.floor((v.length-1)*p)];
+  const left=quant(green.map(p=>p.x),.02), right=quant(green.map(p=>p.x),.98);
+  const top=quant(green.map(p=>p.y),.02), bottom=quant(green.map(p=>p.y),.98);
+  const span=right-left, ox=(left+right)/2, oy=(top+bottom)/2;
+  if (!(span>0)) throw new Error('Invalid rim span');
+  // Spatial bins prevent thick strokes and densely sampled sections dominating.
+  const bins=new Map<string,{x:number;y:number;n:number}>();
+  for(const p of green){
+    const x=(p.x-ox)/span,y=(p.y-oy)/span;
+    if(Math.abs(x)>1 || Math.abs(y)>1.5) continue;
+    const k=`${Math.floor(x*100)},${Math.floor(y*100)}`;
+    const b=bins.get(k) ?? {x:0,y:0,n:0}; b.x+=x;b.y+=y;b.n++;bins.set(k,b);
+  }
+  const pts=Array.from(bins.values(),b=>({x:b.x/b.n,y:b.y/b.n}));
+  if(pts.length<20) throw new Error('Too few rim samples');
+  // Parameters: center x/y, major radius, minor/major ratio, rotation radians.
+  const lo=[-.45,-.65,.40,.75,-Math.PI/2], hi=[.45,.85,1.1,1,Math.PI/2];
+  const clamp=(v:number,i:number)=>Math.max(lo[i],Math.min(hi[i],v));
+  function loss(v:number[]){
+    const [x,y,a,r,t]=v,b=a*r,c=Math.cos(t),s=Math.sin(t);let sum=0;
+    for(const p of pts){
+      const dx=p.x-x,dy=p.y-y,u=c*dx+s*dy,w=-s*dx+c*dy;
+      const f=(u/a)**2+(w/b)**2-1;
+      const d=Math.abs(f)/Math.max(.1,2*Math.hypot(u/(a*a),w/(b*b)));
+      sum+=d<.025?d*d: .05*d-.000625;
+    }
+    return sum/pts.length;
+  }
+  let best:number[]=[] , score=Infinity;
+  for(const y of [0,.18,.35,-.18]) for(const t of [0,Math.PI/4,-Math.PI/4,Math.PI/2]){
+    let v=[0,y,.52,.85,t], f=loss(v), steps=[.05,.05,.05,.05,.2];
+    for(let iter=0;iter<220;iter++){
+      let improved=false;
+      for(let j=0;j<5;j++) for(const sign of [-1,1]){
+        const q=v.slice();q[j]=clamp(q[j]+sign*steps[j],j);const g=loss(q);
+        if(g<f-1e-12){v=q;f=g;improved=true;}
+      }
+      if(!improved){steps=steps.map(s=>s*.65);if(steps[0]<.00015)break;}
+    }
+    if(f<score){best=v;score=f;}
+  }
+  const [x,y,a,r,t]=best;
+  if(!Number.isFinite(score)||score>.003) throw new Error('Unreliable ellipse fit');
+  // Require substantial angular coverage, not a closed outline.
+  const angles=pts.map(p=>{const dx=p.x-x,dy=p.y-y,c=Math.cos(t),s=Math.sin(t);return Math.atan2((-s*dx+c*dy)/(a*r),(c*dx+s*dy)/a);}).sort((a,b)=>a-b);
+  let gap=angles[0]+2*Math.PI-angles[angles.length-1];
+  for(let i=1;i<angles.length;i++)gap=Math.max(gap,angles[i]-angles[i-1]);
+  if(2*Math.PI-gap<Math.PI*.65) throw new Error('Rim arc too short to fit reliably');
+  return {x:ox+x*span,y:oy+y*span,width:2*a*span,height:2*a*r*span,angle:t*180/Math.PI};
+}
+
 // OpenCV ORB features match unchanged details in the original and generated image.
 // RANSAC estimates the transformation; reject low-confidence registrations.
 async function alignAndMeasure(original: Buffer, edited: Buffer): Promise<{
@@ -170,20 +224,13 @@ async function alignAndMeasure(original: Buffer, edited: Buffer): Promise<{
       }
     }
     if (green.length < 70) throw new Error("No usable green rim outline");
-    // Filter isolated green pixels: require local neighbors in the generated mask.
-    // Trim extreme outliers from color noise using percentiles.
-    const xs = green.map(p => p.x).sort((x,y) => x-y);
-    const ys = green.map(p => p.y).sort((x,y) => x-y);
-    const at = (arr: number[], p: number) => arr[Math.floor((arr.length-1)*p)];
-    const left = at(xs, 0.02), right = at(xs, 0.98);
-    const top = at(ys, 0.02), bottom = at(ys, 0.98);
-    const diameter = right-left;
-    if (diameter < src.width*0.025 || diameter > src.width*0.45 ||
-        bottom-top < diameter*0.30 || bottom-top > diameter*1.5)
-      throw new Error("Implausible green outline geometry");
-    const cx = (left+right)/(2*src.width);
-    const cy = (top+bottom)/(2*src.height);
-    const rim: Rim = { found: true, cx, cy, diameter: diameter/src.width };
+    const fit = fitRimEllipse(green);
+    if (fit.width < src.width*0.025 || fit.width > src.width*0.45 ||
+        fit.x < 0 || fit.x > src.width || fit.y < 0 || fit.y > src.height)
+      throw new Error("Implausible fitted rim geometry");
+    const rim: Rim = { found: true, cx: fit.x/src.width, cy: fit.y/src.height,
+      diameter: fit.width/src.width, ellipseWidth: fit.width/src.width,
+      ellipseHeight: fit.height/src.width, ellipseAngle: fit.angle };
     console.log("Rim image-edit alignment:", { matches:pairs.length, inliers:count, meanError, final:rim });
     // Existing Swift diagnostic shows the generated marked image.
     return { rim, comparisonImageBase64: edited.toString("base64") };
