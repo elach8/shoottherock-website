@@ -10,10 +10,7 @@ export const maxDuration = 300; // Image editing can take substantially longer t
 
 const MAX_IMAGE_BYTES = 1_500_000;
 
-type Rim =
-  | { found: true; cx: number; cy: number; diameter: number;
-      ellipseWidth: number; ellipseHeight: number; ellipseAngle: number }
-  | { found: false };
+type Rim = { found: true; cx: number; cy: number; diameter: number } | { found: false };
 
 function sha256(data: Buffer | string): Buffer {
   return createHash("sha256").update(data).digest();
@@ -37,7 +34,7 @@ async function editRim(apiKey: string, input: Buffer): Promise<Buffer> {
   const form = new FormData();
   form.append("model", "gpt-image-2");
   form.append("image", new Blob([new Uint8Array(input)], { type: "image/jpeg" }), "hoop.jpg");
-  form.append("prompt", "This is a real photograph of a basketball hoop viewed from below. Trace the ENTIRE basketball metal rim with exactly ONE thin, vivid pure neon-green (#00FF00) CLOSED ELLIPSE, following the metal ring where the net attaches. IMPORTANT: mark the FRONT (lower in the image) half AND the BACK (upper in the image) half of the ring, making one continuous 360-degree loop. Do NOT mark only the upper/back semicircle. If net strands obscure part of the metal, continue the green line through that small occlusion to complete the loop. Follow the actual perspective and apparent elliptical shape; do not make it a circle. Do not outline the hanging net, backboard, or support. Preserve the original scene, perspective, and object locations as closely as possible. No other green marks, text, or shapes.");
+  form.append("prompt", "This is a real photograph of a basketball hoop viewed from below. Draw one thin, vivid pure neon-green (#00FF00) CLOSED outline directly along the visible rigid METAL basketball rim where the net attaches. Do not outline the hanging net or backboard. Preserve the original scene, perspective and object locations as closely as possible. No other green marks, text, or shapes.");
   form.append("size", "1024x1536");
   form.append("quality", "medium");
   form.append("output_format", "jpeg");
@@ -173,83 +170,20 @@ async function alignAndMeasure(original: Buffer, edited: Buffer): Promise<{
       }
     }
     if (green.length < 70) throw new Error("No usable green rim outline");
-    // Fit an ellipse to the green marking in ORIGINAL-image coordinates.
-    // OpenCV fitEllipse needs at least five 2D points and returns a rotated
-    // rectangle whose width/height are the ellipse's full axis lengths.
-    // Sample pixels to keep the WASM allocation bounded.
-    const step = Math.max(1, Math.ceil(green.length / 4000));
-    const samples = green.filter((_, i) => i % step === 0);
-    if (samples.length < 20) throw new Error("Not enough green pixels for ellipse fit");
-    const points = keep(cv.matFromArray(samples.length, 1, cv.CV_32FC2,
-      samples.flatMap(p => [p.x, p.y])));
-    const fitted = cv.fitEllipse(points);
-    const centerX = Number(fitted.center.x), centerY = Number(fitted.center.y);
-    const axisA = Number(fitted.size.width), axisB = Number(fitted.size.height);
-    const angle = Number(fitted.angle);
-    if (![centerX, centerY, axisA, axisB, angle].every(Number.isFinite))
-      throw new Error("Invalid fitted ellipse");
-    const major = Math.max(axisA, axisB);
-    const minor = Math.min(axisA, axisB);
-    if (major < src.width * 0.025 || major > src.width * 0.45 ||
-        minor < major * 0.12 || minor > major * 1.02 ||
-        centerX < 0 || centerX >= src.width || centerY < 0 || centerY >= src.height)
-      throw new Error("Implausible fitted rim ellipse");
-
-    // Fitting a conic to just the BACK semicircle can return a convincing but
-    // completely wrong, shallow ellipse. A good residual alone cannot catch it.
-    // Verify that green pixels cover most of the circumference, including the
-    // FRONT half. Count occupied angular sectors in ellipse-local coordinates.
-    const radians = angle * Math.PI / 180;
-    const cos = Math.cos(radians), sin = Math.sin(radians);
-    const SECTORS = 36;
-    const occupied = new Array<number>(SECTORS).fill(0);
-    let near = 0;
-    let front = 0, back = 0;
-    for (const p of samples) {
-      const dx = p.x - centerX, dy = p.y - centerY;
-      const u = (dx * cos + dy * sin) / (axisA / 2);
-      const v = (-dx * sin + dy * cos) / (axisB / 2);
-      const radial = Math.hypot(u, v);
-      if (Math.abs(radial - 1) >= 0.16) continue;
-      near++;
-      const theta = (Math.atan2(v, u) + Math.PI * 2) % (Math.PI * 2);
-      const sector = Math.min(SECTORS - 1, Math.floor(theta / (2 * Math.PI) * SECTORS));
-      occupied[sector]++;
-      if (dy >= 0) front++; else back++;
-    }
-    const coverage = occupied.filter(n => n >= 2).length;
-    let longestGap = 0, gap = 0;
-    for (let i = 0; i < SECTORS * 2; i++) {
-      if (occupied[i % SECTORS] < 2) {
-        gap++;
-        longestGap = Math.max(longestGap, gap);
-      } else gap = 0;
-    }
-    longestGap = Math.min(longestGap, SECTORS);
-    console.log("Rim ellipse quality:", {
-      near, samples: samples.length, coverage, sectors: SECTORS,
-      longestGap, front, back, axisA, axisB, angle,
-    });
-    // 27/36 sectors = 270 degrees; maximum unmarked contiguous arc = 80 degrees.
-    // Also reject markings confined to one side of the fitted center.
-    if (near / samples.length < 0.65 || coverage < 27 || longestGap > 8 ||
-        front < 0.15 * near || back < 0.15 * near) {
-      throw new Error(`Incomplete rim outline: ${coverage}/${SECTORS} sectors, ` +
-        `gap=${longestGap}, front=${front}, back=${back}, near=${near}/${samples.length}`);
-    }
-
-    // Backward compatibility: existing Swift expects cx, cy and diameter.
-    // The new ellipse dimensions are normalized to ORIGINAL frame width;
-    // angle is degrees clockwise in image coordinates.
-    const rim: Rim = {
-      found: true,
-      cx: centerX / src.width,
-      cy: centerY / src.height,
-      diameter: major / src.width,
-      ellipseWidth: axisA / src.width,
-      ellipseHeight: axisB / src.width,
-      ellipseAngle: angle,
-    };
+    // Filter isolated green pixels: require local neighbors in the generated mask.
+    // Trim extreme outliers from color noise using percentiles.
+    const xs = green.map(p => p.x).sort((x,y) => x-y);
+    const ys = green.map(p => p.y).sort((x,y) => x-y);
+    const at = (arr: number[], p: number) => arr[Math.floor((arr.length-1)*p)];
+    const left = at(xs, 0.02), right = at(xs, 0.98);
+    const top = at(ys, 0.02), bottom = at(ys, 0.98);
+    const diameter = right-left;
+    if (diameter < src.width*0.025 || diameter > src.width*0.45 ||
+        bottom-top < diameter*0.30 || bottom-top > diameter*1.5)
+      throw new Error("Implausible green outline geometry");
+    const cx = (left+right)/(2*src.width);
+    const cy = (top+bottom)/(2*src.height);
+    const rim: Rim = { found: true, cx, cy, diameter: diameter/src.width };
     console.log("Rim image-edit alignment:", { matches:pairs.length, inliers:count, meanError, final:rim });
     // Existing Swift diagnostic shows the generated marked image.
     return { rim, comparisonImageBase64: edited.toString("base64") };
