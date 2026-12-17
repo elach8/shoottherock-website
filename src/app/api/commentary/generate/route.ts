@@ -241,10 +241,11 @@ export async function POST(request: NextRequest) {
       return jsonError("Invalid AI commentary response.", 502);
     }
 
+    const speechInput = commentary.replace(/\bShai\b/g, "Shay");
     const speechResponse = await openAIRequest("https://api.openai.com/v1/audio/speech", apiKey, {
       model: SPEECH_MODEL,
       voice: SPEECH_VOICE,
-      input: commentary,
+      input: speechInput,
       instructions: ANNOUNCER_INSTRUCTIONS,
       response_format: "wav",
       speed: 1.15,
