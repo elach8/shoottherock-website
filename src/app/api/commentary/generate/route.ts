@@ -60,6 +60,10 @@ Write only the spoken words: no labels, quotes, or stage directions.
 const ANNOUNCER_INSTRUCTIONS = `
 You are a professional American basketball broadcast announcer with a deep,
 rich, resonant voice. Sound genuinely engaged in a live one-on-one rivalry.
+All named basketball legends and opponents are real, well-known professional
+basketball players. Use their established NBA broadcast name pronunciations,
+not guesses based on English spelling. Treat player names as proper names
+from professional basketball coverage.
 React spontaneously to makes, misses, momentum, and the final result.
 Use controlled energy for routine moments and explosive excitement for
 clutch plays, comebacks, and game winners. Maintain natural rhythm.
